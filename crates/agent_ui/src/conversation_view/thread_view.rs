@@ -4501,6 +4501,7 @@ impl ThreadView {
                 h_flex()
                     .group("queue_entry")
                     .w_full()
+                    .items_start()
                     .p_1p5()
                     .gap_1()
                     .bg(cx.theme().colors().editor_background)
