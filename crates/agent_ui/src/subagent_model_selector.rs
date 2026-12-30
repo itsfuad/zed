@@ -5,14 +5,14 @@ use collections::IndexMap;
 use fs::Fs;
 use gpui::{AnyElement, App, DismissEvent, Subscription, Task};
 use language_model::{IconOrSvg, LanguageModelProviderId, LanguageModelRegistry};
+use language_model_selector::{
+    ModelInfo, ModelMatcher, ModelSelectorHeader, ModelSelectorListItem,
+};
 use picker::{Picker, PickerDelegate};
 use settings::{
     AllowedSubagentModels, Settings, SettingsStore, SubagentModel, update_settings_file,
 };
 use ui::prelude::*;
-
-use crate::language_model_selector::{ModelInfo, ModelMatcher};
-use crate::ui::{ModelSelectorHeader, ModelSelectorListItem};
 
 pub type SubagentModelSelector = Picker<SubagentModelSelectorDelegate>;
 
@@ -42,7 +42,6 @@ pub fn subagent_model_selector(
                         language_model::Event::ProviderStateChanged(_)
                             | language_model::Event::AddedProvider(_)
                             | language_model::Event::RemovedProvider(_)
-                            | language_model::Event::ProvidersChanged
                     ) {
                         picker.refresh(window, cx);
                     }
@@ -89,7 +88,7 @@ impl SubagentModelSelectorDelegate {
             == AllowedSubagentModels::SelectedOnly
         {
             LanguageModelRegistry::read_global(cx)
-                .visible_providers()
+                .providers()
                 .into_iter()
                 .filter(|provider| provider.is_authenticated(cx))
                 .flat_map(|provider| {
@@ -366,6 +365,7 @@ mod tests {
             )
         });
 
+        cx.read(|cx| assert!(!AgentSettings::get_global(cx).subagents_enabled()));
         cx.simulate_input("chosen");
         let provider = Arc::new(
             language_model::fake_provider::FakeLanguageModelProvider::new(
@@ -455,6 +455,7 @@ mod tests {
                 }]
             )
         });
+        cx.read(|cx| assert!(AgentSettings::get_global(cx).subagents_enabled()));
         let saved: serde_json::Value =
             serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
         assert_eq!(

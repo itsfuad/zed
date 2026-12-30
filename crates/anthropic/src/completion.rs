@@ -1,13 +1,14 @@
 use anyhow::{Result, anyhow};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
-    LanguageModelRequestToolInput, LanguageModelToolChoice, LanguageModelToolResultContent,
-    LanguageModelToolUse, LanguageModelToolUseInput, MessageContent, ProviderCompactionState, Role,
-    SharedString, StopReason, TokenUsage,
+    LanguageModelRequestTool, LanguageModelRequestToolInput, LanguageModelToolChoice,
+    LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseInput,
+    LanguageModelVendor, MessageContent, ProviderCompactionState, Role, SharedString, StopReason,
+    TokenUsage, ToolSnapshot,
     util::{fix_streamed_json, parse_tool_arguments},
 };
 use std::pin::Pin;
@@ -129,7 +130,9 @@ pub enum AnthropicPromptCacheMode {
 
 fn set_cache_control(content: &mut RequestContent, cache_control: Option<CacheControl>) -> bool {
     match content {
-        RequestContent::RedactedThinking { .. } => false,
+        RequestContent::RedactedThinking { .. }
+        | RequestContent::ToolAddition { .. }
+        | RequestContent::ToolRemoval { .. } => false,
         RequestContent::Text {
             cache_control: target,
             ..
@@ -171,6 +174,7 @@ fn mark_last_cacheable_content(content: &mut [RequestContent], cache_control: Ca
 fn to_anthropic_content(
     content: MessageContent,
     compaction_state_owner: &LanguageModelProviderId,
+    deferred_tools: &HashSet<String>,
 ) -> Result<Option<RequestContent>> {
     match content {
         MessageContent::Text(text) => {
@@ -192,9 +196,7 @@ fn to_anthropic_content(
             text: thinking,
             signature,
         } => {
-            if let Some(signature) = signature
-                && !thinking.is_empty()
-            {
+            if let Some(signature) = signature {
                 Ok(Some(RequestContent::Thinking {
                     thinking,
                     signature,
@@ -231,7 +233,20 @@ fn to_anthropic_content(
             )),
         },
         MessageContent::ToolResult(tool_result) => {
+            // A reference to a tool that is not deferred in this request is
+            // rejected, so references to removed or eager tools are skipped.
+            let tool_references: Vec<_> = tool_result
+                .loaded_tools
+                .iter()
+                .filter(|tool_name| deferred_tools.contains(&***tool_name))
+                .map(|tool_name| ToolResultPart::ToolReference {
+                    tool_name: tool_name.to_string(),
+                })
+                .collect();
             let content = match tool_result.content.as_slice() {
+                // Anthropic rejects a tool result that mixes `tool_reference`
+                // blocks with any other content.
+                _ if !tool_references.is_empty() => ToolResultContent::Multipart(tool_references),
                 [LanguageModelToolResultContent::Text(text)] => {
                     ToolResultContent::Plain(text.to_string())
                 }
@@ -278,28 +293,134 @@ fn to_anthropic_content(
                 cache_control: None,
             }))
         }
-        MessageContent::Compaction(CompactedContext::ProviderState(_)) => Ok(None),
+        MessageContent::Compaction(CompactedContext::ProviderState(_))
+        | MessageContent::ToolSet(_)
+        | MessageContent::ReasoningEffort { .. } => Ok(None),
     }
 }
 
+fn request_tool(
+    tool: language_model_core::LanguageModelRequestTool,
+    defer_loading: bool,
+) -> Result<Tool> {
+    let LanguageModelRequestToolInput::Function {
+        input_schema,
+        use_input_streaming,
+    } = tool.input
+    else {
+        anyhow::bail!("Anthropic does not support custom tools")
+    };
+    Ok(Tool {
+        name: tool.name,
+        description: tool.description,
+        input_schema,
+        eager_input_streaming: use_input_streaming,
+        defer_loading,
+        cache_control: None,
+    })
+}
+
+fn inline_snapshots<'a>(request: &'a LanguageModelRequest, model: &str) -> Vec<ToolSnapshot<'a>> {
+    if !crate::supports_mid_conversation_system_messages(model) {
+        return Vec::new();
+    }
+    let snapshots = language_model_core::tool_snapshots(request);
+    if snapshots
+        .iter()
+        .flat_map(|snapshot| snapshot.tools)
+        .any(|tool| matches!(tool.input, LanguageModelRequestToolInput::Custom { .. }))
+    {
+        return Vec::new();
+    }
+    snapshots
+}
+
+/// The definitions in the cache prefix, before any inline updates.
+pub fn prefix_tools<'a>(
+    request: &'a LanguageModelRequest,
+    model: &str,
+) -> &'a [LanguageModelRequestTool] {
+    inline_snapshots(request, model)
+        .first()
+        .map_or(&request.tools, |initial| initial.tools)
+}
+
+fn inline_tools(
+    request: &mut LanguageModelRequest,
+    model: &str,
+) -> Result<HashMap<usize, Message>> {
+    use crate::ToolDeclaration::{ToolDefinition, ToolReference};
+    let snapshots = inline_snapshots(request, model);
+    let Some(initial) = snapshots.first() else {
+        return Ok(HashMap::default());
+    };
+
+    // A removed tool can be restored by reference until its definition changes.
+    let mut declared = initial.by_name.clone();
+    let mut updates = HashMap::default();
+    for [previous, snapshot] in snapshots.array_windows() {
+        let mut content = Vec::new();
+        for tool in previous.tools {
+            if !snapshot.by_name.contains_key(tool.name.as_str()) {
+                content.push(RequestContent::ToolRemoval {
+                    tool: ToolReference {
+                        name: tool.name.clone(),
+                    },
+                });
+            }
+        }
+        for tool in snapshot.additions_since(previous) {
+            let declaration = if declared.insert(&tool.name, tool) == Some(tool) {
+                ToolReference {
+                    name: tool.name.clone(),
+                }
+            } else {
+                ToolDefinition {
+                    definition: request_tool(tool.clone(), false)?,
+                }
+            };
+            content.push(RequestContent::ToolAddition { tool: declaration });
+        }
+        if !content.is_empty() {
+            updates.insert(
+                snapshot.before_message,
+                Message {
+                    role: crate::Role::System,
+                    content,
+                    output_config: None,
+                },
+            );
+        }
+    }
+    request.tools = initial.tools.to_vec();
+    Ok(updates)
+}
+
 pub fn into_anthropic(
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
     model: String,
     default_temperature: f32,
     max_output_tokens: u64,
     mode: AnthropicModelMode,
+    thinking_types: Option<&crate::ThinkingTypes>,
+    allows_per_message_effort: bool,
     cache_mode: AnthropicPromptCacheMode,
     compaction_state_owner: &LanguageModelProviderId,
 ) -> Result<crate::Request> {
-    let requires_adaptive_thinking = matches!(
-        model.as_str(),
-        "claude-fable-5-2"
-            | "claude-mythos-5-2"
-            | "claude-opus-5-5"
-            | "claude-sonnet-5-5"
-            | "claude-haiku-5-5"
-    );
-    let mode = if requires_adaptive_thinking {
+    let mode = if let Some(types) = thinking_types {
+        if types.adaptive.supported {
+            AnthropicModelMode::AdaptiveThinking
+        } else if types.enabled.supported {
+            match mode {
+                AnthropicModelMode::Thinking { .. } => mode,
+                _ => AnthropicModelMode::Thinking {
+                    budget_tokens: Some(4_096),
+                },
+            }
+        } else {
+            AnthropicModelMode::Default
+        }
+    } else if crate::requires_adaptive_thinking(&model) {
         AnthropicModelMode::AdaptiveThinking
     } else {
         mode
@@ -308,21 +429,55 @@ pub fn into_anthropic(
         .max_output_tokens
         .map_or(max_output_tokens, |limit| limit.min(max_output_tokens));
     let mut new_messages: Vec<Message> = Vec::new();
+    let mut pending_system_updates: Vec<Message> = Vec::new();
     let mut system_message = String::new();
     let mut any_message_wants_cache = false;
+    let supports_system_updates = crate::supports_mid_conversation_system_messages(&model);
 
-    for message in request.messages {
-        if message.contents_empty() {
-            continue;
+    let opt_out = if request.thinking_allowed {
+        None
+    } else if let Some(types) = thinking_types
+        && (types.disabled.is_some() || types.between_tools.is_some())
+    {
+        if types.disabled.as_ref().is_some_and(|mode| mode.supported) {
+            Some(Thinking::Disabled)
+        } else if types
+            .between_tools
+            .as_ref()
+            .is_some_and(|mode| mode.supported)
+        {
+            Some(Thinking::BetweenTools)
+        } else {
+            None
         }
-
-        any_message_wants_cache |= message.cache;
-
+    } else {
+        crate::thinking_opt_out_fallback(&model)
+    };
+    let between_tools = matches!(opt_out, Some(Thinking::BetweenTools));
+    let replay_effort = allows_per_message_effort
+        && crate::supports_per_message_effort(&model)
+        && (request.thinking_allowed || between_tools)
+        && matches!(mode, AnthropicModelMode::AdaptiveThinking);
+    let mut baseline_effort = None;
+    let mut effective_effort = None;
+    let mut tool_updates = inline_tools(&mut request, &model)?;
+    let deferred_tools = request.deferred_tool_names();
+    let end = request.messages.len();
+    for (index, message) in request.messages.into_iter().enumerate() {
         match message.role {
             Role::User | Role::Assistant => {
+                if let Some(update) = tool_updates.remove(&index) {
+                    pending_system_updates.push(update);
+                }
+                if message.contents_empty() {
+                    continue;
+                }
+                any_message_wants_cache |= message.cache;
                 let mut anthropic_message_content = Vec::new();
                 for content in message.content {
-                    if let Some(content) = to_anthropic_content(content, compaction_state_owner)? {
+                    if let Some(content) =
+                        to_anthropic_content(content, compaction_state_owner, &deferred_tools)?
+                    {
                         anthropic_message_content.push(content);
                     }
                 }
@@ -333,6 +488,17 @@ pub fn into_anthropic(
                 };
                 if anthropic_message_content.is_empty() {
                     continue;
+                }
+
+                // A section with text must precede an assistant message or
+                // end the array. Only flush after conversion: an assistant
+                // turn with just unsigned thinking can disappear here.
+                if anthropic_role == crate::Role::Assistant
+                    || pending_system_updates
+                        .iter()
+                        .all(|message| message.content.is_empty())
+                {
+                    new_messages.append(&mut pending_system_updates);
                 }
 
                 if cache_mode == AnthropicPromptCacheMode::Legacy && message.cache {
@@ -355,15 +521,91 @@ pub fn into_anthropic(
                 new_messages.push(Message {
                     role: anthropic_role,
                     content: anthropic_message_content,
+                    output_config: None,
                 });
             }
             Role::System => {
-                if !system_message.is_empty() {
-                    system_message.push_str("\n\n");
+                if !supports_system_updates || new_messages.is_empty() {
+                    if !message.contents_empty() {
+                        any_message_wants_cache |= message.cache;
+                        if !system_message.is_empty() {
+                            system_message.push_str("\n\n");
+                        }
+                        system_message.push_str(&message.string_contents());
+                    }
+                    continue;
                 }
-                system_message.push_str(&message.string_contents());
+                let mut text = String::new();
+                let mut effort = None;
+                for block in message.content {
+                    match block {
+                        MessageContent::Text(block) => text.push_str(&block),
+                        MessageContent::ToolSet(_) => {}
+                        MessageContent::ReasoningEffort {
+                            model_vendor,
+                            effort: value,
+                        } => {
+                            if replay_effort
+                                && model_vendor == LanguageModelVendor::Anthropic
+                                && let Ok(value) = value.parse::<crate::Effort>()
+                            {
+                                baseline_effort.get_or_insert(value);
+                                effort = Some(value);
+                            }
+                        }
+                        _ => anyhow::bail!(
+                            "Anthropic system updates must contain only text, tool sets or effort"
+                        ),
+                    }
+                }
+                // Only the last selection at this boundary governs the reply.
+                let output_config = effort.and_then(|effort| {
+                    let previous = effective_effort.replace(effort).or(baseline_effort);
+                    (previous != Some(effort)).then_some(crate::OutputConfig {
+                        effort: Some(effort),
+                    })
+                });
+
+                let mut content = Vec::new();
+                if !text.chars().all(char::is_whitespace) {
+                    any_message_wants_cache |= message.cache;
+                    content.push(RequestContent::Text {
+                        text,
+                        cache_control: (cache_mode == AnthropicPromptCacheMode::Legacy
+                            && message.cache)
+                            .then_some(CacheControl {
+                                cache_type: CacheControlType::Ephemeral,
+                                ttl: None,
+                            }),
+                    });
+                }
+                if !content.is_empty() || output_config.is_some() {
+                    pending_system_updates.push(Message {
+                        role: crate::Role::System,
+                        content,
+                        output_config,
+                    });
+                }
             }
         }
+    }
+    new_messages.append(&mut pending_system_updates);
+    new_messages.extend(tool_updates.remove(&end));
+    // A retry can select a different effort without rewriting the capture.
+    if let Some(previous) = effective_effort
+        && let Some(current) = request
+            .thinking_effort
+            .as_deref()
+            .and_then(|value| value.parse::<crate::Effort>().ok())
+        && current != previous
+    {
+        new_messages.push(Message {
+            role: crate::Role::System,
+            content: Vec::new(),
+            output_config: Some(crate::OutputConfig {
+                effort: Some(current),
+            }),
+        });
     }
 
     // When caching is enabled, mark the static prefix (tools + system) with an
@@ -393,24 +635,15 @@ pub fn into_anthropic(
     let mut tools: Vec<Tool> = request
         .tools
         .into_iter()
-        .map(|tool| match tool.input {
-            LanguageModelRequestToolInput::Function {
-                input_schema,
-                use_input_streaming,
-            } => Ok(Tool {
-                name: tool.name,
-                description: tool.description,
-                input_schema,
-                eager_input_streaming: use_input_streaming,
-                cache_control: None,
-            }),
-            LanguageModelRequestToolInput::Custom { .. } => {
-                Err(anyhow::anyhow!("Anthropic does not support custom tools"))
-            }
+        .map(|tool| {
+            let defer_loading = deferred_tools.contains(&tool.name);
+            request_tool(tool, defer_loading)
         })
         .collect::<Result<_>>()?;
+    // Deferred tools sit outside the cached prefix, and Anthropic rejects
+    // `cache_control` on them.
     if let Some(cache_control) = long_lived_cache
-        && let Some(last_tool) = tools.last_mut()
+        && let Some(last_tool) = tools.iter_mut().rfind(|tool| !tool.defer_loading)
     {
         last_tool.cache_control = Some(cache_control);
     }
@@ -430,24 +663,11 @@ pub fn into_anthropic(
             }),
             AnthropicModelMode::Default => None,
         }
-    } else if model == "claude-sonnet-5-5" {
-        Some(Thinking::BetweenTools)
-    } else if crate::requires_explicit_thinking_opt_out(&model) {
-        // On Claude Opus 5 and Haiku 5.5, omitting the `thinking` field no longer means
-        // "off": the model runs adaptive thinking by default, so features
-        // that suppress thinking (e.g. inline assist) must opt out
-        // explicitly. `disabled` is only accepted at effort `high` or below;
-        // that holds here because `output_config` is never sent when thinking
-        // is disallowed, and the server-side default effort is `high` or below.
-        // <https://platform.claude.com/docs/en/about-claude/models/migration-guide#migrating-to-claude-opus-5>
-        Some(Thinking::Disabled)
     } else {
-        None
+        opt_out
     };
 
-    // These models reject non-default sampling controls even when thinking is off.
-    // <https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters>
-    let temperature = if requires_adaptive_thinking {
+    let temperature = if crate::rejects_custom_temperature(&model) {
         None
     } else {
         request.temperature.or(Some(default_temperature))
@@ -476,25 +696,18 @@ pub fn into_anthropic(
             LanguageModelToolChoice::None => ToolChoice::None,
         }),
         metadata: None,
-        output_config: if request.thinking_allowed
-            && matches!(mode, AnthropicModelMode::AdaptiveThinking)
-        {
-            request.thinking_effort.as_deref().and_then(|effort| {
-                let effort = match effort {
-                    "low" => Some(crate::Effort::Low),
-                    "medium" => Some(crate::Effort::Medium),
-                    "high" => Some(crate::Effort::High),
-                    "xhigh" => Some(crate::Effort::XHigh),
-                    "max" => Some(crate::Effort::Max),
-                    _ => None,
-                };
-                effort.map(|effort| crate::OutputConfig {
-                    effort: Some(effort),
-                })
+        output_config: baseline_effort
+            .or_else(|| {
+                if request.thinking_allowed && matches!(mode, AnthropicModelMode::AdaptiveThinking)
+                {
+                    request.thinking_effort.as_deref()?.parse().ok()
+                } else {
+                    None
+                }
             })
-        } else {
-            None
-        },
+            .map(|effort| crate::OutputConfig {
+                effort: Some(effort),
+            }),
         stop_sequences: Vec::new(),
         speed: request.speed.map(Into::into),
         temperature,
@@ -868,7 +1081,8 @@ mod tests {
     use futures::executor::block_on;
     use language_model_core::{
         ANTHROPIC_PROVIDER_ID, ANTHROPIC_PROVIDER_NAME, LanguageModelCompletionEvent,
-        LanguageModelImage, LanguageModelRequestMessage, MessageContent, TokenUsage,
+        LanguageModelImage, LanguageModelRequestMessage, LanguageModelToolLoading, MessageContent,
+        TokenUsage,
     };
 
     #[test]
@@ -916,6 +1130,178 @@ mod tests {
         );
     }
 
+    fn message(role: Role, content: Vec<MessageContent>) -> LanguageModelRequestMessage {
+        LanguageModelRequestMessage {
+            role,
+            content,
+            cache: false,
+            reasoning_details: None,
+        }
+    }
+
+    fn convert_system_updates(request: LanguageModelRequest) -> Result<crate::Request> {
+        into_anthropic(
+            request,
+            "claude-sonnet-5-5".into(),
+            1.0,
+            4096,
+            AnthropicModelMode::AdaptiveThinking,
+            None,
+            true,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )
+    }
+
+    #[test]
+    fn inline_declarations_survive_conversion_and_disable_calls_during_compaction() -> Result<()> {
+        use language_model_core::MessageContent::ToolSet;
+        let tool = LanguageModelRequestTool::function(
+            "read".into(),
+            "Read".into(),
+            serde_json::json!({"type":"object"}),
+            false,
+        );
+        let mut request = LanguageModelRequest {
+            messages: vec![
+                message(Role::User, vec!["Start".into()]),
+                message(Role::System, vec![ToolSet(vec![])]),
+                message(Role::Assistant, vec!["Ready".into()]),
+                message(Role::User, vec!["Read".into()]),
+                message(Role::System, vec![ToolSet(vec![tool.clone()])]),
+                message(Role::Assistant, vec!["Done".into()]),
+                message(Role::User, vec!["Stop".into()]),
+            ],
+            ..Default::default()
+        };
+        let wire =
+            serde_json::to_value(convert_system_updates(request.clone())?.into_compact_request())?;
+        assert_eq!(
+            wire["messages"][3]["content"][0]["tool"]["definition"]["name"],
+            "read"
+        );
+        assert_eq!(
+            wire["messages"][6]["content"][0],
+            serde_json::json!({
+                "type":"tool_removal", "tool":{"type":"tool_reference", "name":"read"}
+            })
+        );
+        assert_eq!(wire["tool_choice"]["type"], "none");
+        let mut changed = tool;
+        changed.description = "Read a directory".into();
+        request.tools.push(changed);
+        assert!(prefix_tools(&request, "claude-sonnet-5-5").is_empty());
+        assert_eq!(prefix_tools(&request, "claude-sonnet-5"), request.tools);
+        let wire = serde_json::to_value(convert_system_updates(request.clone())?)?;
+        assert_eq!(
+            wire["messages"][6]["content"][0]["tool"]["definition"]["description"],
+            "Read a directory"
+        );
+
+        // Removing the user input leaves no legal slot for a replacement.
+        request.messages.pop();
+        let fallback = convert_system_updates(request)?;
+        assert_eq!(fallback.tools[0].description, "Read a directory");
+        assert!(
+            fallback
+                .messages
+                .iter()
+                .all(|message| message.role != crate::Role::System)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn system_updates_combine_text_with_the_latest_effort() -> Result<()> {
+        let effort = |model_vendor, effort: &str| MessageContent::ReasoningEffort {
+            model_vendor,
+            effort: effort.into(),
+        };
+        let shared_request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("medium".into()),
+            messages: vec![
+                message(Role::User, vec!["First".into()]),
+                message(
+                    Role::System,
+                    vec![
+                        effort(LanguageModelVendor::OpenAi, "medium"),
+                        effort(LanguageModelVendor::Anthropic, "low"),
+                    ],
+                ),
+                message(Role::Assistant, vec!["Answer".into()]),
+                message(Role::User, vec!["Next".into()]),
+                message(
+                    Role::System,
+                    vec![
+                        "Opus instructions".into(),
+                        effort(LanguageModelVendor::Anthropic, "low"),
+                        effort(LanguageModelVendor::Anthropic, "high"),
+                    ],
+                ),
+                message(Role::Assistant, vec!["Opus answer".into()]),
+                message(Role::User, vec!["Back to Sonnet".into()]),
+                message(
+                    Role::System,
+                    vec![
+                        "Before".into(),
+                        effort(LanguageModelVendor::Anthropic, "low"),
+                        "After".into(),
+                        effort(LanguageModelVendor::Anthropic, "medium"),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let request = convert_system_updates(shared_request.clone())?;
+        let wire = serde_json::to_value(request)?;
+        assert_eq!(wire["output_config"], serde_json::json!({"effort":"low"}));
+        assert_eq!(
+            wire["messages"],
+            serde_json::json!([
+                {"role":"user","content":[{"type":"text","text":"First"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Answer"}]},
+                {"role":"user","content":[{"type":"text","text":"Next"}]},
+                {"role":"system","content":[{"type":"text","text":"Opus instructions"}],"output_config":{"effort":"high"}},
+                {"role":"assistant","content":[{"type":"text","text":"Opus answer"}]},
+                {"role":"user","content":[{"type":"text","text":"Back to Sonnet"}]},
+                {"role":"system","content":[{"type":"text","text":"BeforeAfter"}],"output_config":{"effort":"medium"}}
+            ])
+        );
+
+        let mut retry = shared_request.clone();
+        retry.thinking_effort = Some("high".into());
+        let retry = convert_system_updates(retry)?;
+        assert_eq!(
+            retry
+                .messages
+                .last()
+                .and_then(|message| message.output_config.as_ref())
+                .and_then(|config| config.effort),
+            Some(crate::Effort::High)
+        );
+
+        let mut between_tools = shared_request;
+        between_tools.thinking_allowed = false;
+        between_tools.thinking_effort = None;
+        between_tools.messages.extend([
+            message(Role::Assistant, vec!["Sonnet answer".into()]),
+            message(Role::User, vec!["Use a tool".into()]),
+        ]);
+        let request = convert_system_updates(between_tools)?;
+        assert!(matches!(request.thinking, Some(Thinking::BetweenTools)));
+        let off_wire = serde_json::to_value(request)?;
+        assert_eq!(off_wire["output_config"], wire["output_config"]);
+        assert!(
+            off_wire["messages"]
+                .as_array()
+                .unwrap()
+                .starts_with(wire["messages"].as_array().unwrap())
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn test_caching_uses_top_level_auto_and_long_lived_prefix() {
         let request = LanguageModelRequest {
@@ -933,6 +1319,12 @@ mod tests {
                         MessageContent::Image(LanguageModelImage::empty()),
                         MessageContent::Image(LanguageModelImage::empty()),
                     ],
+                    cache: true,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::System,
+                    content: vec![MessageContent::Text("Prefer terse answers.\n".into())],
                     cache: true,
                     reasoning_details: None,
                 },
@@ -958,11 +1350,13 @@ mod tests {
         };
 
         let anthropic_request = into_anthropic(
-            request,
-            "claude-3-5-sonnet".to_string(),
+            request.clone(),
+            "claude-opus-4-8".to_string(),
             0.7,
             4096,
             AnthropicModelMode::Default,
+            None,
+            false,
             AnthropicPromptCacheMode::Automatic,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -974,8 +1368,12 @@ mod tests {
         );
         // No message content block should carry cache_control anymore; the
         // conversation breakpoint is set via top-level automatic caching.
-        assert_eq!(anthropic_request.messages.len(), 1);
-        for block in &anthropic_request.messages[0].content {
+        assert_eq!(anthropic_request.messages.len(), 2);
+        for block in anthropic_request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+        {
             let cache_control = match block {
                 RequestContent::Text { cache_control, .. }
                 | RequestContent::Thinking { cache_control, .. }
@@ -983,7 +1381,9 @@ mod tests {
                 | RequestContent::ToolUse { cache_control, .. }
                 | RequestContent::ToolResult { cache_control, .. }
                 | RequestContent::Compaction { cache_control, .. } => *cache_control,
-                RequestContent::RedactedThinking { .. } => None,
+                RequestContent::RedactedThinking { .. }
+                | RequestContent::ToolAddition { .. }
+                | RequestContent::ToolRemoval { .. } => None,
             };
             assert!(
                 cache_control.is_none(),
@@ -1003,6 +1403,15 @@ mod tests {
 
         // System prompt is emitted in array form with a long-TTL breakpoint on
         // the final text block.
+        let serialized = serde_json::to_value(&anthropic_request).unwrap();
+        assert_eq!(serialized["system"][0]["text"], "You are helpful.");
+        assert_eq!(
+            serialized["messages"][1],
+            serde_json::json!({
+                "role": "system",
+                "content": [{"type": "text", "text": "Prefer terse answers.\n"}]
+            }),
+        );
         match anthropic_request.system {
             Some(StringOrContents::Content(ref blocks)) => {
                 assert_eq!(blocks.len(), 1);
@@ -1029,6 +1438,205 @@ mod tests {
                 ttl: Some(CacheTtl::OneHour),
             })
         ));
+
+        let legacy_request = into_anthropic(
+            request,
+            "claude-3-5-sonnet".to_string(),
+            0.7,
+            4096,
+            AnthropicModelMode::Default,
+            None,
+            false,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(&legacy_request).unwrap();
+        assert_eq!(
+            serialized["system"][0]["text"],
+            "You are helpful.\n\nPrefer terse answers.\n"
+        );
+        assert_eq!(legacy_request.messages.len(), 1);
+    }
+
+    #[test]
+    fn system_updates_follow_joined_users_after_dropped_thinking() -> Result<()> {
+        let text = |role, text: &str| message(role, vec![text.into()]);
+        let interrupted = || {
+            message(
+                Role::Assistant,
+                vec![MessageContent::Thinking {
+                    text: "Partial thinking".into(),
+                    signature: None,
+                }],
+            )
+        };
+        let request = into_anthropic(
+            LanguageModelRequest {
+                messages: vec![
+                    text(Role::User, "First"),
+                    text(Role::System, "First update"),
+                    interrupted(),
+                    text(Role::User, "Second"),
+                    text(Role::System, "Second update"),
+                    text(Role::Assistant, "Reply"),
+                    text(Role::User, "Third"),
+                    text(Role::System, "Third update"),
+                    interrupted(),
+                    text(Role::User, "Follow-up"),
+                ],
+                ..Default::default()
+            },
+            "claude-opus-5-5".into(),
+            1.0,
+            4096,
+            AnthropicModelMode::Default,
+            None,
+            false,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )?;
+        assert_eq!(
+            serde_json::to_value(request)?["messages"],
+            serde_json::json!([
+                {"role":"user","content":[{"type":"text","text":"First"},{"type":"text","text":"Second"}]},
+                {"role":"system","content":[{"type":"text","text":"First update"}]},
+                {"role":"system","content":[{"type":"text","text":"Second update"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Reply"}]},
+                {"role":"user","content":[{"type":"text","text":"Third"},{"type":"text","text":"Follow-up"}]},
+                {"role":"system","content":[{"type":"text","text":"Third update"}]}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_tool_search_defers_tools_and_replays_tool_references() {
+        let request = LanguageModelRequest {
+            messages: vec![
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![MessageContent::Text("Search the web.".to_string())],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::Assistant,
+                    content: vec![MessageContent::ToolUse(LanguageModelToolUse {
+                        id: "toolu_01".into(),
+                        name: "tool_search".into(),
+                        raw_input: r#"{"query":"select:web_search"}"#.to_string(),
+                        input: LanguageModelToolUseInput::Json(
+                            serde_json::json!({"query": "select:web_search"}),
+                        ),
+                        is_input_complete: true,
+                        thought_signature: None,
+                    })],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![MessageContent::ToolResult(
+                        language_model_core::LanguageModelToolResult {
+                            tool_use_id: "toolu_01".into(),
+                            tool_name: "tool_search".into(),
+                            is_error: false,
+                            content: vec![LanguageModelToolResultContent::Text(
+                                "Loaded `web_search`.".into(),
+                            )],
+                            output: None,
+                            // `removed_tool` is no longer in the request.
+                            loaded_tools: vec!["web_search".into(), "removed_tool".into()],
+                        },
+                    )],
+                    cache: true,
+                    reasoning_details: None,
+                },
+            ],
+            thread_id: None,
+            prompt_cache_key: None,
+            prompt_id: None,
+            intent: None,
+            stop: vec![],
+            temperature: None,
+            tools: vec![
+                language_model_core::LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Search,
+                    ..language_model_core::LanguageModelRequestTool::function(
+                        "tool_search".into(),
+                        "Loads deferred tools.".into(),
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )
+                },
+                language_model_core::LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Deferred,
+                    ..language_model_core::LanguageModelRequestTool::function(
+                        "web_search".into(),
+                        "Searches the web.".into(),
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )
+                },
+            ],
+            tool_choice: None,
+            thinking_allowed: false,
+            thinking_effort: None,
+            speed: None,
+            compact_at_tokens: None,
+            max_output_tokens: None,
+        };
+
+        let convert = |request: LanguageModelRequest| {
+            let anthropic_request = into_anthropic(
+                request,
+                "claude-opus-4-8".to_string(),
+                0.7,
+                4096,
+                AnthropicModelMode::Default,
+                None,
+                false,
+                AnthropicPromptCacheMode::Automatic,
+                &ANTHROPIC_PROVIDER_ID,
+            )
+            .unwrap();
+            serde_json::to_value(&anthropic_request).unwrap()
+        };
+
+        let serialized = convert(request.clone());
+        assert_eq!(
+            serialized["tools"],
+            serde_json::json!([
+                {
+                    "name": "tool_search",
+                    "description": "Loads deferred tools.",
+                    "input_schema": {"type": "object"},
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                },
+                {
+                    "name": "web_search",
+                    "description": "Searches the web.",
+                    "input_schema": {"type": "object"},
+                    "defer_loading": true
+                }
+            ])
+        );
+        assert_eq!(
+            serialized["messages"][2]["content"][0]["content"],
+            serde_json::json!([{"type": "tool_reference", "tool_name": "web_search"}])
+        );
+
+        // Without a search tool nothing could load deferred tools, so they are
+        // sent up front and the result's text replaces the references.
+        let mut without_search = request;
+        without_search.tools.remove(0);
+        let serialized = convert(without_search);
+        assert_eq!(serialized["tools"][0].get("defer_loading"), None);
+        assert_eq!(
+            serialized["messages"][2]["content"][0]["content"],
+            serde_json::json!("Loaded `web_search`.")
+        );
     }
 
     #[test]
@@ -1077,6 +1685,8 @@ mod tests {
             0.7,
             4096,
             AnthropicModelMode::Default,
+            None,
+            false,
             AnthropicPromptCacheMode::Legacy,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1143,6 +1753,8 @@ mod tests {
             1.0,
             128_000,
             AnthropicModelMode::AdaptiveThinking,
+            None,
+            false,
             AnthropicPromptCacheMode::Automatic,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1157,40 +1769,204 @@ mod tests {
     }
 
     #[test]
+    fn test_advertised_thinking_types() {
+        for (types, thinking_allowed, expected) in [
+            (
+                serde_json::json!({"adaptive": {"supported": true}}),
+                true,
+                Some("adaptive"),
+            ),
+            (
+                serde_json::json!({"enabled": {"supported": true}}),
+                true,
+                Some("enabled"),
+            ),
+            (serde_json::json!({}), true, None),
+            (
+                serde_json::json!({"disabled": {"supported": true}}),
+                false,
+                Some("disabled"),
+            ),
+            (
+                serde_json::json!({
+                    "disabled": {"supported": true},
+                    "between_tools": {"supported": true}
+                }),
+                false,
+                Some("disabled"),
+            ),
+            (
+                serde_json::json!({
+                    "disabled": {"supported": false},
+                    "between_tools": {"supported": true}
+                }),
+                false,
+                Some("between_tools"),
+            ),
+            (
+                serde_json::json!({
+                    "disabled": {"supported": false},
+                    "between_tools": {"supported": false}
+                }),
+                false,
+                None,
+            ),
+        ] {
+            let types = serde_json::from_value(types).expect("valid thinking types");
+            for model in ["unknown-model", "claude-opus-5-5"] {
+                let request = LanguageModelRequest {
+                    thinking_allowed,
+                    thinking_effort: Some("max".into()),
+                    ..Default::default()
+                };
+                let request = into_anthropic(
+                    request,
+                    model.to_string(),
+                    1.0,
+                    64_000,
+                    AnthropicModelMode::Default,
+                    Some(&types),
+                    false,
+                    AnthropicPromptCacheMode::Automatic,
+                    &ANTHROPIC_PROVIDER_ID,
+                )
+                .expect("request should use a supported thinking mode or the model default");
+                let json = serde_json::to_value(&request).expect("valid request");
+                assert_eq!(json["thinking"]["type"].as_str(), expected);
+                if expected.is_none() {
+                    assert!(json.get("thinking").is_none());
+                }
+                if !thinking_allowed {
+                    assert!(request.output_config.is_none());
+                    assert!(json["thinking"]["block_binding"].is_null());
+                }
+                let count = serde_json::to_value(request.into_count_tokens_request())
+                    .expect("valid token count request");
+                assert_eq!(count["thinking"], json["thinking"]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_model_fallback_thinking_and_sampling_restrictions() {
+        for (model, requires_adaptive, accepts_temperature) in [
+            ("claude-fable-5-2", true, false),
+            ("claude-mythos-5-2", true, false),
+            ("claude-fable-5-1", true, false),
+            ("claude-mythos-5-1", true, false),
+            ("claude-fable-5", true, false),
+            ("claude-mythos-5", true, false),
+            ("claude-opus-5-5", true, false),
+            ("claude-opus-5", true, false),
+            ("claude-opus-4-8", true, false),
+            ("claude-opus-4-7", true, false),
+            ("claude-sonnet-5-5", true, false),
+            ("claude-sonnet-5", true, false),
+            ("claude-haiku-5-5", true, false),
+            ("claude-mythos-preview", false, false),
+            ("claude-opus-4-6", false, true),
+            ("claude-haiku-5-4", false, true),
+            ("claude-opus-4-10", true, false),
+            ("claude-sonnet-6", true, false),
+            ("claude-haiku-6", true, false),
+            ("claude-fable-6", true, false),
+            ("claude-mythos-6", true, false),
+            ("claude-unknown-6", false, true),
+            ("claude-opus-latest", false, true),
+        ] {
+            for thinking_allowed in [false, true] {
+                let request = into_anthropic(
+                    LanguageModelRequest {
+                        thinking_allowed,
+                        temperature: Some(0.7),
+                        ..Default::default()
+                    },
+                    model.to_string(),
+                    1.0,
+                    16_000,
+                    AnthropicModelMode::Thinking {
+                        budget_tokens: Some(4_096),
+                    },
+                    None,
+                    false,
+                    AnthropicPromptCacheMode::Automatic,
+                    &ANTHROPIC_PROVIDER_ID,
+                )
+                .expect("fallback request");
+                assert_eq!(
+                    request.temperature,
+                    accepts_temperature.then_some(0.7),
+                    "{model}, thinking_allowed={thinking_allowed}"
+                );
+                if thinking_allowed {
+                    assert!(
+                        matches!(
+                            (requires_adaptive, request.thinking),
+                            (true, Some(Thinking::Adaptive { .. }))
+                                | (false, Some(Thinking::Enabled { .. }))
+                        ),
+                        "{model}, requires_adaptive={requires_adaptive}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_latest_models_preserve_system_updates() {
+        for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
+            let request = into_anthropic(
+                LanguageModelRequest {
+                    messages: [Role::User, Role::System]
+                        .into_iter()
+                        .map(|role| LanguageModelRequestMessage {
+                            role,
+                            content: vec![MessageContent::Text("Update".into())],
+                            cache: false,
+                            reasoning_details: None,
+                        })
+                        .collect(),
+                    thinking_allowed: true,
+                    ..Default::default()
+                },
+                model.to_string(),
+                1.0,
+                16_000,
+                AnthropicModelMode::Default,
+                None,
+                false,
+                AnthropicPromptCacheMode::Automatic,
+                &ANTHROPIC_PROVIDER_ID,
+            )
+            .expect("request with system update");
+            assert!(request.system.is_none());
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .map(|message| &message.role)
+                    .collect::<Vec<_>>(),
+                vec![&crate::Role::User, &crate::Role::System],
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn test_block_binding_sent_only_for_prefix_binding_models() {
-        // (model, expects_block_binding): Claude Fable 5.1 rejects a replayed
-        // thinking block with a 400 when the conversation prefix changed, so
-        // its requests opt into dropping invalidated blocks instead. Models
-        // without the prefix-binding check must not receive the beta field.
+        // Opt into dropping invalidated blocks only on models that check the prefix.
         for (model, expects_block_binding) in [
             ("claude-fable-5-2", true),
             ("claude-mythos-5-2", true),
             ("claude-opus-5-5", true),
             ("claude-fable-5-1", true),
             ("claude-fable-5", false),
-            ("claude-mythos-5-1", false),
+            ("claude-mythos-5-1", true),
             ("claude-opus-5", false),
         ] {
             let request = LanguageModelRequest {
-                messages: vec![LanguageModelRequestMessage {
-                    role: Role::User,
-                    content: vec![MessageContent::Text("Hi".to_string())],
-                    cache: false,
-                    reasoning_details: None,
-                }],
-                thread_id: None,
-                prompt_cache_key: None,
-                prompt_id: None,
-                intent: None,
-                stop: vec![],
-                temperature: None,
-                tools: vec![],
-                tool_choice: None,
                 thinking_allowed: true,
-                thinking_effort: None,
-                speed: None,
-                compact_at_tokens: None,
-                max_output_tokens: None,
+                ..Default::default()
             };
 
             let anthropic_request = into_anthropic(
@@ -1199,6 +1975,8 @@ mod tests {
                 1.0,
                 128_000,
                 AnthropicModelMode::AdaptiveThinking,
+                None,
+                false,
                 AnthropicPromptCacheMode::Automatic,
                 &ANTHROPIC_PROVIDER_ID,
             )
@@ -1239,6 +2017,8 @@ mod tests {
         // outright, so those models must keep omitting the field.
         for (model, expects_explicit_opt_out) in [
             ("claude-opus-5", true),
+            ("claude-sonnet-5", true),
+            ("claude-haiku-5-5", true),
             ("claude-fable-5-2", false),
             ("claude-mythos-5-2", false),
             ("claude-opus-5-5", false),
@@ -1246,25 +2026,8 @@ mod tests {
             ("claude-fable-5", false),
         ] {
             let request = LanguageModelRequest {
-                messages: vec![LanguageModelRequestMessage {
-                    role: Role::User,
-                    content: vec![MessageContent::Text("Hi".to_string())],
-                    cache: false,
-                    reasoning_details: None,
-                }],
-                thread_id: None,
-                prompt_cache_key: None,
-                prompt_id: None,
-                intent: None,
-                stop: vec![],
-                temperature: None,
-                tools: vec![],
-                tool_choice: None,
-                thinking_allowed: false,
-                thinking_effort: None,
-                speed: None,
-                compact_at_tokens: None,
-                max_output_tokens: None,
+                thinking_effort: Some("max".into()),
+                ..Default::default()
             };
 
             let anthropic_request = into_anthropic(
@@ -1273,6 +2036,8 @@ mod tests {
                 1.0,
                 128_000,
                 AnthropicModelMode::AdaptiveThinking,
+                None,
+                false,
                 AnthropicPromptCacheMode::Automatic,
                 &ANTHROPIC_PROVIDER_ID,
             )
@@ -1293,15 +2058,6 @@ mod tests {
                 assert!(
                     anthropic_request.thinking.is_none(),
                     "{model} should omit the thinking field entirely"
-                );
-            }
-            if matches!(
-                model,
-                "claude-opus-5-5" | "claude-fable-5-2" | "claude-mythos-5-2"
-            ) {
-                assert!(
-                    anthropic_request.temperature.is_none(),
-                    "{model} must omit temperature because adaptive thinking is always on"
                 );
             }
         }
@@ -1339,6 +2095,8 @@ mod tests {
             1.0,
             128_000,
             AnthropicModelMode::AdaptiveThinking,
+            None,
+            false,
             AnthropicPromptCacheMode::Automatic,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1403,6 +2161,8 @@ mod tests {
             0.7,
             4096,
             AnthropicModelMode::Default,
+            None,
+            false,
             AnthropicPromptCacheMode::Automatic,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1456,6 +2216,8 @@ mod tests {
             AnthropicModelMode::Thinking {
                 budget_tokens: Some(10000),
             },
+            None,
+            false,
             AnthropicPromptCacheMode::Automatic,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1518,6 +2280,27 @@ mod tests {
     }
 
     #[test]
+    fn test_signed_thinking_with_omitted_text_survives_serialization() {
+        let result = request_with_assistant_content(vec![MessageContent::Thinking {
+            text: String::new(),
+            signature: Some("valid-signature".to_string()),
+        }]);
+
+        let messages = serde_json::to_value(&result.messages).expect("serialize request messages");
+        assert_eq!(
+            messages.get(1),
+            Some(&serde_json::json!({
+                "role": "assistant",
+                "content": [{
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": "valid-signature",
+                }],
+            }))
+        );
+    }
+
+    #[test]
     fn test_only_unsigned_thinking_block_omits_entire_message() {
         let result = request_with_assistant_content(vec![MessageContent::Thinking {
             text: "Cancelled before any text or signature".to_string(),
@@ -1557,6 +2340,8 @@ mod tests {
             1.0,
             4096,
             AnthropicModelMode::Default,
+            None,
+            false,
             AnthropicPromptCacheMode::Disabled,
             &ANTHROPIC_PROVIDER_ID,
         )
@@ -1582,6 +2367,7 @@ mod tests {
             description: "Search the project.".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
             eager_input_streaming: false,
+            defer_loading: false,
             cache_control: None,
         });
         request.tool_choice = Some(crate::ToolChoice::Auto);
@@ -1676,6 +2462,7 @@ mod tests {
         let owned = to_anthropic_content(
             summary_owned_by(ANTHROPIC_PROVIDER_ID),
             &ANTHROPIC_PROVIDER_ID,
+            &HashSet::default(),
         )
         .unwrap()
         .expect("compaction block should be produced");
@@ -1694,6 +2481,7 @@ mod tests {
         let foreign = to_anthropic_content(
             summary_owned_by(LanguageModelProviderId::new("other-anthropic-backend")),
             &ANTHROPIC_PROVIDER_ID,
+            &HashSet::default(),
         )
         .unwrap()
         .expect("compaction block should be produced");
