@@ -227,13 +227,17 @@ With `"selected_only"`, the model of the thread that spawns the subagent is not 
 
 With `"none"`, or with `"selected_only"` and an empty list, subagents are off: Zed does not offer the agent the subagent tool, and existing subagents cannot be resumed.
 
-When restrictions are enabled, `spawn_agent` can only resume subagent sessions. It cannot resume an ordinary thread as a subagent.
+When restrictions are enabled, `spawn_agent` can only resume subagent sessions. It cannot resume an ordinary thread as a subagent. Retrying from a subagent's own view also checks the current policy. With Same Provider, that retry requires the original parent thread to be open and using the same provider.
+
+Same Provider compares Zed provider IDs, not model vendors. A provider such as Zed can offer models from several vendors. If two provider/model pairs produce the same slash-separated tool ID, `spawn_agent` rejects that explicit ID. You can still set `agent.subagent_model` with separate `provider` and `model` fields.
 
 The restriction also applies to `agent.subagent_model`: if it is not permitted, it is not used. If it is permitted but unavailable, the subagent only falls back to the parent thread's model when that model is permitted too. Zed checks the setting when a subagent is created and again when one is resumed. A running subagent that follows the parent thread's model keeps its current model if you switch the thread to one that is not permitted, including when changing profiles. Subagents also cannot retry a refused request with a fallback model that is not permitted. A request for a model that is not permitted fails instead of falling back to another model.
 
+Changing the policy does not cancel work already in progress. A running subagent's refusal fallback stays within its current provider and must satisfy the current policy. The restriction controls the subagent's main model, not separately configured compaction or summary models.
+
 These settings only apply to subagents. They do not limit the model of a separate thread that the agent starts with the `create_thread` tool; to prevent that, turn the tool off in the [agent profile](./agent-profiles.md).
 
-You can also change these settings from the subagent button in the message editor, or with {#action agent::ToggleSubagentModelSelector}. The menu uses the same names: Any Model, Same Provider, Selected Only, and None. Under Selected Only, the menu also lists the available models; choosing one adds it to or removes it from the selected models. The button shows a crossed-out icon while subagents are off.
+You can also change these settings from the subagent button in the message editor, or with {#action agent::ToggleSubagentModelSelector}. The menu uses the same names: Any Model, Same Provider, Selected Only, and None. Under Selected Only, the menu also lists the available models; choosing one adds it to or removes it from the selected models. You can remove previously selected models even if their provider is no longer available. The button shows a crossed-out icon while subagents are off.
 
 ## Model Temperature {#model-temperature}
 

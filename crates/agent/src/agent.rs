@@ -2511,7 +2511,24 @@ impl NativeAgentConnection {
                 // Recheck after each wait: another queued submission may have accepted
                 // a successor while this one was waiting for the previous driver.
                 loop {
-                    let previous = agent.update(cx, |agent, _cx| -> Result<_> {
+                    let previous = agent.update(cx, |agent, cx| -> Result<_> {
+                        // A retry from the child's view has no spawn_agent call to validate it.
+                        // Check before interrupting an existing turn and again after waiting.
+                        if content.is_none() {
+                            let thread = agent
+                                .sessions
+                                .get(&session_id)
+                                .context("Session not found")?
+                                .thread
+                                .read(cx);
+                            if let Some(parent_id) = thread.parent_thread_id() {
+                                let parent = agent
+                                    .sessions
+                                    .get(&parent_id)
+                                    .map(|session| session.thread.read(cx));
+                                thread.ensure_subagent_run_permitted(parent, cx)?;
+                            }
+                        }
                         let session = agent
                             .sessions
                             .get_mut(&session_id)
@@ -3661,15 +3678,24 @@ impl NativeThreadEnvironment {
         let Some(parent_thread_entity) = self.thread.upgrade() else {
             anyhow::bail!("Parent thread no longer exists".to_string());
         };
+        let explicit = model.is_some();
         let model = if let Some(model_id) = model {
-            let Some(language_model) = self
-                .agent
-                .read_with(cx, |agent, _| agent.models.model_from_id(&model_id))?
-            else {
-                anyhow::bail!(
-                    "Model {model_id} is unavailable. Call list_agents_and_models to inspect available models."
-                );
-            };
+            // Both halves of the tool's provider/model ID can contain slashes. The
+            // selector's map keeps only one entry per ID, so check the catalog directly.
+            let mut matches = LanguageModelRegistry::read_global(cx)
+                .available_models(cx)
+                .filter(|model| LanguageModels::model_id(model) == model_id);
+            let language_model = matches.next().with_context(|| format!(
+                "Model {model_id} is unavailable. Call list_agents_and_models to inspect available models."
+            ))?;
+            anyhow::ensure!(
+                matches.all(|other| other.is_same_as(&language_model)),
+                "Model ID {model_id} is ambiguous across providers. Request a different model or configure agent.subagent_model with separate provider and model fields."
+            );
+            anyhow::ensure!(
+                language_model.is_disabled().is_none(),
+                "Model {model_id} is disabled."
+            );
             parent_thread_entity
                 .read(cx)
                 .ensure_subagent_model_permitted(
@@ -3699,10 +3725,20 @@ impl NativeThreadEnvironment {
         });
         // A configured subagent model that is unavailable leaves the subagent on
         // the parent's model, which the user's settings may not permit either.
-        if let Some(model) = subagent_thread.read(cx).model() {
-            parent_thread_entity
-                .read(cx)
-                .ensure_subagent_model_permitted(&model.provider_id().0, &model.id().0, cx)?;
+        subagent_thread
+            .read(cx)
+            .ensure_subagent_run_permitted(Some(parent_thread_entity.read(cx)), cx)?;
+
+        if explicit && let Some(selection) = model.as_ref() {
+            anyhow::ensure!(
+                subagent_thread.read(cx).model().is_some_and(|actual| {
+                    selection.provider.0 == actual.provider_id().0.as_ref()
+                        && selection.model == actual.id().0.as_ref()
+                }),
+                "Requested subagent model {}/{} is no longer available",
+                selection.provider.0,
+                selection.model
+            );
         }
 
         let session_id = subagent_thread.read(cx).id().clone();
@@ -3755,32 +3791,23 @@ impl NativeThreadEnvironment {
 
         let depth = subagent_thread.read(cx).depth();
 
-        anyhow::ensure!(
-            subagent_thread.read(cx).is_subagent()
-                || agent_settings::AgentSettings::get_global(cx).allowed_subagent_models
-                    == settings::AllowedSubagentModels::Any,
-            "Only subagent sessions can be resumed while subagent model restrictions are enabled."
-        );
-
         // A resumed session keeps its model, so it has to be checked again: the
         // settings or the parent's model may have changed since it was created.
-        if let Some(parent_thread_entity) = self.thread.upgrade()
-            && let Some(model) = subagent_thread.read(cx).model()
-        {
-            parent_thread_entity
-                .read(cx)
-                .ensure_subagent_model_permitted(&model.provider_id().0, &model.id().0, cx)?;
-        }
+        let parent_thread_entity = self
+            .thread
+            .upgrade()
+            .context("Parent thread no longer exists")?;
+        subagent_thread
+            .read(cx)
+            .ensure_subagent_run_permitted(Some(parent_thread_entity.read(cx)), cx)?;
 
-        if let Some(parent_thread_entity) = self.thread.upgrade() {
-            telemetry::event!(
-                "Subagent Started",
-                session = parent_thread_entity.read(cx).id().to_string(),
-                subagent_session = session_id.to_string(),
-                depth,
-                is_resumed = true,
-            );
-        }
+        telemetry::event!(
+            "Subagent Started",
+            session = parent_thread_entity.read(cx).id().to_string(),
+            subagent_session = session_id.to_string(),
+            depth,
+            is_resumed = true,
+        );
 
         self.prompt_subagent(session_id, subagent_thread, acp_thread)
     }
@@ -4004,11 +4031,9 @@ impl SubagentHandle for NativeSubagentHandle {
 
         cx.spawn(async move |cx| {
             let (task, token_limit_rx, _subscription) = cx.update(|cx| {
-                parent_thread
-                    .update(cx, |parent_thread, _cx| {
-                        parent_thread.register_running_subagent(thread.downgrade())
-                    })
-                    .ok();
+                let parent = parent_thread.upgrade().context("Parent thread no longer exists")?;
+                thread.read(cx).ensure_subagent_run_permitted(Some(parent.read(cx)), cx)?;
+                parent.update(cx, |parent, _| parent.register_running_subagent(thread.downgrade()));
 
                 let ratio_before_prompt = thread
                     .read(cx)
@@ -4035,8 +4060,8 @@ impl SubagentHandle for NativeSubagentHandle {
                     ),
                     Err(_) => Task::ready(Err(anyhow!("Subagent connection is not native"))),
                 };
-                (task, token_limit_rx, subscription)
-            });
+                anyhow::Ok((task, token_limit_rx, subscription))
+            })?;
 
             let mut task = task.fuse();
             let response = futures::select_biased! {
@@ -4769,6 +4794,70 @@ mod internal_tests {
             });
         });
         test.spawn(None, cx).unwrap_err();
+        for restriction in [
+            AllowedSubagentModels::SelectedOnly,
+            AllowedSubagentModels::Any,
+        ] {
+            SubagentModelTest::update_settings(cx, |settings| {
+                settings.allowed_subagent_models = restriction
+            });
+            assert!(
+                test.spawn(Some("team/api/model/name"), cx)
+                    .unwrap_err()
+                    .contains("ambiguous")
+            );
+        }
+        // The configured pair is unambiguous even though the tool ID isn't.
+        let session = test.spawn(None, cx).unwrap();
+        test.agent.read_with(cx, |agent, cx| {
+            let model = agent
+                .sessions
+                .get(&session)
+                .unwrap()
+                .thread
+                .read(cx)
+                .model()
+                .unwrap();
+            assert_eq!(&*model.provider_id().0, "team");
+            assert_eq!(&*model.id().0, "api/model/name");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_subagent_disabled_model_never_replaces_an_explicit_request(
+        cx: &mut TestAppContext,
+    ) {
+        let test = SubagentModelTest::new(cx).await;
+        let provider = Arc::new(FakeLanguageModelProvider::new(
+            "disabled".to_string().into(),
+            "Disabled".to_string().into(),
+        ));
+        provider.update_model("fake", |model| {
+            model.disabled_reason = Some(language_model::DisabledReason::new("Unavailable"));
+        });
+        cx.update(|cx| {
+            LanguageModelRegistry::global(cx)
+                .update(cx, |registry, cx| registry.register_provider(provider, cx))
+        });
+        SubagentModelTest::update_settings(cx, |settings| {
+            settings.subagent_model = Some(LanguageModelSelection {
+                provider: "disabled".to_string().into(),
+                model: "fake".into(),
+                ..other_corp_selection()
+            });
+        });
+        assert!(
+            test.spawn(Some("disabled/fake"), cx)
+                .unwrap_err()
+                .contains("disabled")
+        );
+        let inherited = test.spawn(None, cx).unwrap();
+        assert_eq!(test.model_of(&inherited, cx), "parent-corp/parent-model");
+        SubagentModelTest::update_settings(cx, |settings| {
+            settings.allowed_subagent_models = AllowedSubagentModels::SelectedOnly;
+            settings.selected_subagent_models = vec![selected_subagent_model("disabled", "fake")];
+        });
+        test.spawn(None, cx).unwrap_err();
     }
 
     #[gpui::test]
@@ -4891,6 +4980,23 @@ mod internal_tests {
             test.spawn(Some("parent-corp/parent-model"), cx)
                 .unwrap_err();
             test.resume(&session, cx).unwrap_err();
+        }
+
+        for policy in [
+            AllowedSubagentModels::Any,
+            AllowedSubagentModels::SameProvider,
+            AllowedSubagentModels::SelectedOnly,
+        ] {
+            SubagentModelTest::update_settings(cx, |settings| {
+                settings.allowed_subagent_models = policy;
+                for profile in settings.profiles.values_mut() {
+                    profile.tools.insert(
+                        <crate::SpawnAgentTool as crate::AgentTool>::NAME.into(),
+                        false,
+                    );
+                }
+            });
+            assert!(!test.offers_spawn_tool(cx));
         }
     }
 

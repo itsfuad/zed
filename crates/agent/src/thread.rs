@@ -1297,22 +1297,6 @@ impl ThreadModel {
     }
 }
 
-impl From<&ThreadModel> for Option<DbLanguageModel> {
-    fn from(model: &ThreadModel) -> Self {
-        match model {
-            ThreadModel::Ready(model) => Some(DbLanguageModel {
-                provider: model.provider_id().to_string(),
-                model: model.id().0.to_string(),
-            }),
-            ThreadModel::Unresolved(selection) => Some(DbLanguageModel {
-                provider: selection.provider.0.to_string(),
-                model: selection.model.0.to_string(),
-            }),
-            ThreadModel::Unset => None,
-        }
-    }
-}
-
 /// The parts of `to_db` that are worth saving while a message streams. Token
 /// usage and scroll position are left out because they can change on every
 /// streamed chunk or scroll, and some fields never change after creation.
@@ -1559,7 +1543,9 @@ impl Thread {
         selection: &LanguageModelSelection,
         cx: &mut Context<Self>,
     ) {
-        let Some(model) = Self::resolve_model_from_selection(selection, cx) else {
+        let Some(model) = Self::resolve_model_from_selection(selection, cx)
+            .filter(|model| model.is_disabled().is_none())
+        else {
             log::warn!(
                 "failed to resolve configured subagent model: {}/{}",
                 selection.provider.0,
@@ -1835,6 +1821,11 @@ impl Thread {
             .profile
             .unwrap_or_else(|| settings.default_profile.clone());
 
+        let inherits_parent_model_settings = db_thread.subagent_context.is_none()
+            || db_thread
+                .model
+                .as_ref()
+                .is_none_or(|model| !model.explicit_subagent_model);
         let saved_selection = db_thread.model.map(|model| SelectedModel {
             provider: model.provider.into(),
             model: model.model.into(),
@@ -1913,7 +1904,7 @@ impl Thread {
                 offset_in_item: gpui::px(sp.offset_in_item),
             }),
             running_subagents: Vec::new(),
-            inherits_parent_model_settings: true,
+            inherits_parent_model_settings,
             sandboxed_terminal_temp_dir: db_thread.sandboxed_terminal_temp_dir,
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::from_db(
                 &db_thread.sandbox_grants,
@@ -1983,6 +1974,24 @@ impl Thread {
         sandboxing_available_for_project(self.project.read(cx), cx)
     }
 
+    fn db_model(&self) -> Option<DbLanguageModel> {
+        let (provider, model) = match &self.model {
+            ThreadModel::Ready(model) => {
+                (model.provider_id().to_string(), model.id().0.to_string())
+            }
+            ThreadModel::Unresolved(selection) => (
+                selection.provider.0.to_string(),
+                selection.model.0.to_string(),
+            ),
+            ThreadModel::Unset => return None,
+        };
+        Some(DbLanguageModel {
+            provider,
+            model,
+            explicit_subagent_model: !self.inherits_parent_model_settings,
+        })
+    }
+
     /// A field added here must also go in `StreamingSaveKey`, unless saving it
     /// can wait until the response finishes streaming.
     pub fn to_db(&self, cx: &App) -> Task<DbThread> {
@@ -1995,7 +2004,7 @@ impl Thread {
             initial_project_snapshot: None,
             cumulative_token_usage: self.cumulative_token_usage,
             request_token_usage: self.request_token_usage.clone(),
-            model: (&self.model).into(),
+            model: self.db_model(),
             profile: Some(self.profile_id.clone()),
             subagent_context: self.subagent_context.clone(),
             speed: self.speed,
@@ -2032,7 +2041,7 @@ impl Thread {
             retained_history_revision: self.retained_history_revision,
             title: self.title.clone(),
             summary: self.summary.clone(),
-            model: (&self.model).into(),
+            model: self.db_model(),
             profile_id: self.profile_id.clone(),
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
@@ -2097,10 +2106,41 @@ impl Thread {
         self.model.as_model()
     }
 
+    pub(crate) fn ensure_subagent_run_permitted(
+        &self,
+        parent: Option<&Thread>,
+        cx: &App,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.is_subagent()
+                || AgentSettings::get_global(cx).allowed_subagent_models
+                    == settings::AllowedSubagentModels::Any,
+            "Only subagent sessions can be resumed while subagent model restrictions are enabled."
+        );
+        ensure_subagents_enabled(cx)?;
+        let model = self
+            .model()
+            .context("The subagent's model is unavailable")?;
+        anyhow::ensure!(
+            model.is_disabled().is_none(),
+            "The subagent's model is disabled"
+        );
+        Self::check_subagent_model(parent, &model.provider_id().0, &model.id().0, cx)
+    }
+
     /// Checks a model for a subagent of this thread against
     /// `agent.allowed_subagent_models`.
     pub(crate) fn ensure_subagent_model_permitted(
         &self,
+        provider_id: &str,
+        model_id: &str,
+        cx: &App,
+    ) -> Result<()> {
+        Self::check_subagent_model(Some(self), provider_id, model_id, cx)
+    }
+
+    fn check_subagent_model(
+        parent: Option<&Thread>,
         provider_id: &str,
         model_id: &str,
         cx: &App,
@@ -2110,11 +2150,14 @@ impl Thread {
             settings::AllowedSubagentModels::Any => {}
             settings::AllowedSubagentModels::NoModels => ensure_subagents_enabled(cx)?,
             settings::AllowedSubagentModels::SameProvider => {
-                let parent_provider_id = self.model().map(|model| model.provider_id().0);
+                let parent_provider_id = parent
+                    .and_then(Thread::model)
+                    .context("Same Provider requires a parent thread with a resolved model")?
+                    .provider_id();
                 anyhow::ensure!(
-                    parent_provider_id.as_deref() == Some(provider_id),
-                    "Model {provider_id}/{model_id} is not permitted: the user's settings restrict subagents to this thread's provider ({}). Omit `model` to use the default subagent model.",
-                    parent_provider_id.as_deref().unwrap_or("none")
+                    parent_provider_id.0.as_ref() == provider_id,
+                    "Model {provider_id}/{model_id} is not permitted: the user's settings restrict subagents to this thread's provider ({}).",
+                    parent_provider_id.0
                 );
             }
             settings::AllowedSubagentModels::SelectedOnly => {
@@ -2535,19 +2578,21 @@ impl Thread {
         // applies, even if the user re-selects the same profile.
         self.profile_downgraded_for_restricted_workspace = false;
 
-        if self.profile_id == profile_id {
-            return;
-        }
-
-        self.profile_id = profile_id.clone();
-
         // Subagents receive model changes through the parent's permission and inheritance checks.
-        if self.subagent_context.is_none()
-            && let Some(model) = Self::resolve_profile_model(&self.profile_id, cx)
+        if self.profile_id != profile_id
+            && self.subagent_context.is_none()
+            && let Some(model) = Self::resolve_profile_model(&profile_id, cx)
         {
             self.set_model(model, cx);
         }
+        self.set_profile_id(profile_id, cx);
+    }
 
+    fn set_profile_id(&mut self, profile_id: AgentProfileId, cx: &mut Context<Self>) {
+        if self.profile_id == profile_id {
+            return;
+        }
+        self.profile_id = profile_id.clone();
         for subagent in &self.running_subagents {
             subagent
                 .update(cx, |thread, cx| thread.set_profile(profile_id.clone(), cx))
@@ -2600,14 +2645,15 @@ impl Thread {
             thinking_effort,
             speed,
         } = NewThreadSettings::get(&self.project, cx);
-        self.set_profile(profile_id, cx);
+        // A new thread starts on the default model, not the profile's preferred model.
+        self.set_profile_id(profile_id, cx);
         self.profile_downgraded_for_restricted_workspace =
             profile_downgraded_for_restricted_workspace;
+        // Option inheritance depends on which subagents could follow the model change.
+        self.set_model(model, cx);
         self.set_thinking_enabled(thinking_enabled, cx);
         self.set_thinking_effort(thinking_effort, cx);
         self.set_speed(speed, cx);
-        // Last, since a new thread doesn't start on its profile's preferred model.
-        self.set_model(model, cx);
         self.thread_only = false;
         cx.notify();
     }
@@ -3460,7 +3506,9 @@ impl Thread {
                         .read(cx)
                         .available_models(cx)
                         .find(|m| {
-                            m.provider_id() == provider_id && m.id().0.as_ref() == fallback_id
+                            m.provider_id() == provider_id
+                                && m.id().0.as_ref() == fallback_id
+                                && (!this.is_subagent() || m.is_disabled().is_none())
                         });
                     if found.is_none() {
                         log::info!(
@@ -9707,10 +9755,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_subagent_retry_requires_resolved_model_and_provider(cx: &mut TestAppContext) {
+        let (parent, _events, fake) = setup_thread_for_test(cx).await;
+        parent.update(cx, |thread, cx| thread.set_model(fake.model("fake"), cx));
+        let child = cx.new(|cx| Thread::new_subagent(&parent, None, cx));
+        child.update(cx, |thread, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.allowed_subagent_models = settings::AllowedSubagentModels::SameProvider;
+            AgentSettings::override_global(settings.clone(), cx);
+            thread.ensure_subagent_run_permitted(None, cx).unwrap_err();
+            thread
+                .ensure_subagent_run_permitted(Some(parent.read(cx)), cx)
+                .unwrap();
+            thread.model = ThreadModel::Unresolved(SelectedModel {
+                provider: "fake".to_string().into(),
+                model: "missing".to_string().into(),
+            });
+            for policy in [
+                settings::AllowedSubagentModels::SameProvider,
+                settings::AllowedSubagentModels::NoModels,
+                settings::AllowedSubagentModels::SelectedOnly,
+            ] {
+                settings.allowed_subagent_models = policy;
+                settings.selected_subagent_models =
+                    vec![selected_subagent_model("fake", "missing")];
+                AgentSettings::override_global(settings.clone(), cx);
+                thread
+                    .ensure_subagent_run_permitted(Some(parent.read(cx)), cx)
+                    .unwrap_err();
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_subagent_refusal_fallback_respects_allowed_models(cx: &mut TestAppContext) {
         for (restriction, allow_fallback) in [
             (settings::AllowedSubagentModels::SelectedOnly, false),
             (settings::AllowedSubagentModels::SelectedOnly, true),
+            (settings::AllowedSubagentModels::SameProvider, true),
+            (settings::AllowedSubagentModels::NoModels, false),
             (settings::AllowedSubagentModels::Any, true),
         ] {
             let (parent, _event_stream, fake) = setup_thread_for_test(cx).await;
@@ -10625,6 +10708,146 @@ mod tests {
         }
     }
 
+    async fn reload_thread(thread: &Entity<Thread>, cx: &mut TestAppContext) -> Entity<Thread> {
+        let saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        let json = serde_json::to_value(saved).expect("serialize thread");
+        let saved = serde_json::from_value(json).expect("deserialize thread");
+        cx.update(|cx| {
+            let thread = thread.read(cx);
+            let id = thread.id().clone();
+            let project = thread.project.clone();
+            let project_context = thread.project_context.clone();
+            let context_server_registry = thread.context_server_registry.clone();
+            let templates = thread.templates.clone();
+            cx.new(|cx| {
+                Thread::from_db(
+                    id,
+                    saved,
+                    project,
+                    project_context,
+                    context_server_registry,
+                    templates,
+                    cx,
+                )
+            })
+        })
+    }
+
+    #[test]
+    fn test_legacy_saved_model_defaults_to_inheriting() {
+        let legacy = json!({ "provider": "fake", "model": "fake" });
+        let model: DbLanguageModel = serde_json::from_value(legacy.clone()).expect("legacy model");
+        assert!(!model.explicit_subagent_model);
+        assert_eq!(
+            serde_json::to_value(model).expect("serialize model"),
+            legacy
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reloaded_subagent_model_inheritance(cx: &mut TestAppContext) {
+        let (parent, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let selection = LanguageModelSelection {
+            provider: LanguageModelProviderSetting("fake".to_string()),
+            model: "fake".to_string(),
+            enable_thinking: false,
+            effort: None,
+            speed: None,
+        };
+        parent.update(cx, |thread, cx| {
+            thread.set_model(fake.model("fake"), cx);
+            thread.set_thinking_enabled(false, cx);
+            thread.set_thinking_effort(None, cx);
+            thread.set_speed(None, cx);
+        });
+        let explicit =
+            cx.update(|cx| cx.new(|cx| Thread::new_subagent(&parent, Some(&selection), cx)));
+        let inherited = cx.update(|cx| cx.new(|cx| Thread::new_subagent(&parent, None, cx)));
+        let explicit = reload_thread(&explicit, cx).await;
+        let inherited = reload_thread(&inherited, cx).await;
+
+        parent.update(cx, |thread, cx| {
+            thread.register_running_subagent(explicit.downgrade());
+            thread.register_running_subagent(inherited.downgrade());
+            thread.set_thinking_enabled(true, cx);
+            thread.set_thinking_effort(Some("high".into()), cx);
+            thread.set_speed(Some(Speed::Fast), cx);
+            thread.set_model(fake.model("other"), cx);
+        });
+        explicit.read_with(cx, |thread, _| {
+            assert_eq!(&*thread.model().expect("explicit model").id().0, "fake");
+            assert!(!thread.thinking_enabled());
+            assert_eq!(thread.thinking_effort(), None);
+            assert_eq!(thread.speed(), None);
+        });
+        inherited.read_with(cx, |thread, _| {
+            assert_eq!(&*thread.model().expect("inherited model").id().0, "other");
+            assert!(thread.thinking_enabled());
+            assert_eq!(thread.thinking_effort.as_deref(), Some("high"));
+            assert_eq!(thread.speed(), Some(Speed::Fast));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reset_to_defaults_propagates_options_after_model_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (parent, _event_stream, fake) = setup_thread_for_test(cx).await;
+        parent.update(cx, |thread, cx| {
+            thread.set_model(fake.model("other"), cx);
+            thread.set_thinking_enabled(false, cx);
+            thread.set_thinking_effort(None, cx);
+            thread.set_speed(None, cx);
+        });
+        let subagents = setup_parent_with_subagents(cx, &parent, 1);
+        let child = subagents.first().expect("running subagent");
+
+        fake.model("profile-model");
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            let default_model = LanguageModelSelection {
+                provider: LanguageModelProviderSetting("fake".to_string()),
+                model: "fake".to_string(),
+                enable_thinking: true,
+                effort: Some("high".into()),
+                speed: Some(Speed::Fast),
+            };
+            let mut profile = settings.profiles.values().next().expect("profile").clone();
+            profile.default_model = Some(LanguageModelSelection {
+                model: "profile-model".into(),
+                ..default_model.clone()
+            });
+            settings.default_profile = AgentProfileId("model-profile".into());
+            settings
+                .profiles
+                .insert(settings.default_profile.clone(), profile);
+            settings.default_model = Some(default_model);
+            settings.allowed_subagent_models = settings::AllowedSubagentModels::SelectedOnly;
+
+            for allowed in [false, true] {
+                let mut settings = settings.clone();
+                let expected_model = if allowed { "fake" } else { "other" };
+                settings.selected_subagent_models = vec![
+                    selected_subagent_model("fake", expected_model),
+                    selected_subagent_model("fake", "profile-model"),
+                ];
+                AgentSettings::override_global(settings, cx);
+                parent.update(cx, |thread, cx| {
+                    thread.mark_thread_only(cx);
+                    thread.reset_to_defaults(cx);
+                    assert!(!thread.is_thread_only());
+                    assert_eq!(&*thread.model().expect("default model").id().0, "fake");
+                    assert!(thread.thinking_enabled());
+                });
+                let child = child.read(cx);
+                assert_eq!(&*child.model().expect("child model").id().0, expected_model);
+                assert_eq!(child.thinking_enabled(), allowed);
+                assert_eq!(child.thinking_effort.as_deref(), allowed.then_some("high"));
+                assert_eq!(child.speed(), allowed.then_some(Speed::Fast));
+            }
+        });
+    }
+
     #[gpui::test]
     async fn test_reloaded_thread_keeps_automatic_profile_downgrade_out_of_defaults(
         cx: &mut TestAppContext,
@@ -10649,25 +10872,7 @@ mod tests {
             thread.mark_thread_only(cx);
         });
 
-        let db_thread = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
-        let reloaded = cx.update(|cx| {
-            let thread = thread.read(cx);
-            let project = thread.project.clone();
-            let project_context = thread.project_context.clone();
-            let context_server_registry = thread.context_server_registry.clone();
-            let templates = thread.templates.clone();
-            cx.new(|cx| {
-                Thread::from_db(
-                    acp_v2::SessionId::new("reloaded"),
-                    db_thread,
-                    project,
-                    project_context,
-                    context_server_registry,
-                    templates,
-                    cx,
-                )
-            })
-        });
+        let reloaded = reload_thread(&thread, cx).await;
         reloaded.update(cx, |thread, cx| {
             assert!(thread.profile_was_downgraded());
             thread.save_as_defaults(cx);

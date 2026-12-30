@@ -46,6 +46,8 @@ pub struct SerializedThread {
 pub struct SerializedLanguageModel {
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_subagent_model: bool,
 }
 
 impl SerializedThread {

@@ -7549,6 +7549,22 @@ async fn test_native_subagent_reports_and_restores_each_runs_outcome(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_subagent_handle_rechecks_policy_before_send(cx: &mut TestAppContext) {
+    let test = SubagentCompactionTest::new(cx).await;
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        settings.allowed_subagent_models = settings::AllowedSubagentModels::NoModels;
+        AgentSettings::override_global(settings, cx);
+    });
+    let send = test.send("not allowed", cx);
+    assert!(test.fake.pending_completions_for(&test.model).is_empty());
+    assert!(send.await.unwrap_err().to_string().contains("turned off"));
+    test.parent.read_with(cx, |parent, cx| {
+        assert!(parent.running_subagent_ids(cx).is_empty())
+    });
+}
+
+#[gpui::test]
 async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
     cx: &mut TestAppContext,
 ) {
@@ -7574,6 +7590,30 @@ async fn test_native_subagent_restores_the_outcome_of_a_retry_from_its_own_view(
     let failed_run_end = subagent.read_with(cx, |subagent, _| subagent.entries().len());
 
     // A retry from the subagent's own view doesn't go through the parent's tool call.
+    for policy in [
+        settings::AllowedSubagentModels::NoModels,
+        settings::AllowedSubagentModels::SelectedOnly,
+    ] {
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.allowed_subagent_models = policy;
+            settings.selected_subagent_models = vec![selected_subagent_model("other", "fake")];
+            AgentSettings::override_global(settings, cx);
+        });
+        let retry = subagent.update(cx, |subagent, cx| subagent.retry(cx));
+        cx.run_until_parked();
+        assert!(test.fake.pending_completions_for(&test.model).is_empty());
+        let error = retry.await.err().expect("disallowed retry").to_string();
+        assert!(
+            error.contains("turned off") || error.contains("not permitted"),
+            "{error}"
+        );
+    }
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        settings.allowed_subagent_models = settings::AllowedSubagentModels::SameProvider;
+        AgentSettings::override_global(settings, cx);
+    });
     let retry = subagent.update(cx, |subagent, cx| subagent.retry(cx));
     cx.run_until_parked();
     test.fake.send_last_text(&test.model, "done");

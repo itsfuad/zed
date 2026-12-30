@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use agent_settings::AgentSettings;
-use collections::IndexMap;
+use collections::{HashSet, IndexMap};
 use fs::Fs;
 use gpui::{AnyElement, App, DismissEvent, Subscription, Task};
 use language_model::{IconOrSvg, LanguageModelProviderId, LanguageModelRegistry};
@@ -26,7 +26,7 @@ pub fn subagent_model_selector(
         fs: <dyn Fs>::global(cx),
         entries: Vec::new(),
         selected_index: 0,
-        query: String::new(),
+        query: None,
         // The rows and their checked state come from settings, which are written
         // asynchronously.
         _subscriptions: vec![
@@ -60,7 +60,7 @@ pub struct SubagentModelSelectorDelegate {
     fs: Arc<dyn Fs>,
     entries: Vec<SubagentModelEntry>,
     selected_index: usize,
-    query: String,
+    query: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,6 +71,24 @@ enum SubagentModelEntry {
     },
     Rule(AllowedSubagentModels),
     Model(ModelInfo),
+    Unavailable(SubagentModel),
+}
+
+impl SubagentModelEntry {
+    fn selectable(&self, settings: &AgentSettings) -> bool {
+        match self {
+            Self::Header { .. } => false,
+            Self::Rule(_) | Self::Unavailable(_) => true,
+            Self::Model(info) => info.model.is_disabled().is_none() || is_selected(info, settings),
+        }
+    }
+}
+
+fn is_selected(info: &ModelInfo, settings: &AgentSettings) -> bool {
+    settings
+        .selected_subagent_models
+        .iter()
+        .any(|selected| selected.matches_model(&info.model.provider_id().0, &info.model.id().0))
 }
 
 const RULES: [(AllowedSubagentModels, &str); 4] = [
@@ -84,9 +102,10 @@ impl SubagentModelSelectorDelegate {
     fn update_entries(&mut self, query: &str, cx: &App) {
         // The selected models only apply under "Selected Only", so they are
         // only listed there.
-        let models = if AgentSettings::get_global(cx).allowed_subagent_models
-            == AllowedSubagentModels::SelectedOnly
-        {
+        let settings = AgentSettings::get_global(cx);
+        let selected_only = settings.allowed_subagent_models == AllowedSubagentModels::SelectedOnly;
+        let mut seen = HashSet::default();
+        let models = if selected_only {
             LanguageModelRegistry::read_global(cx)
                 .providers()
                 .into_iter()
@@ -97,13 +116,28 @@ impl SubagentModelSelectorDelegate {
                         .into_iter()
                         .map(move |model| ModelInfo::new(&*provider, model, &Default::default()))
                 })
+                .filter(|info| seen.insert((info.model.provider_id(), info.model.id())))
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
 
+        let mut unavailable = Vec::new();
+        if selected_only {
+            let search = query.to_lowercase();
+            for selected in &settings.selected_subagent_models {
+                let key = (
+                    selected.provider.0.clone().into(),
+                    selected.model.clone().into(),
+                );
+                if seen.insert(key) && selected.to_string().to_lowercase().contains(&search) {
+                    unavailable.push(selected.clone());
+                }
+            }
+        }
+
         let mut entries = Vec::new();
-        let models = if query.is_empty() || models.is_empty() {
+        let models = if query.is_empty() || !selected_only {
             entries.push(SubagentModelEntry::Header {
                 title: "Allowed Subagent Models".into(),
                 has_border: false,
@@ -113,7 +147,7 @@ impl SubagentModelSelectorDelegate {
                     .iter()
                     .map(|(rule, _)| SubagentModelEntry::Rule(*rule)),
             );
-            if !models.is_empty() {
+            if !models.is_empty() || !unavailable.is_empty() {
                 entries.push(SubagentModelEntry::Header {
                     title: "Selected Models".into(),
                     has_border: true,
@@ -151,9 +185,17 @@ impl SubagentModelSelectorDelegate {
             entries.extend(models.into_iter().map(SubagentModelEntry::Model));
         }
 
-        // Provider updates can reorder rows without changing the query.
+        if !unavailable.is_empty() {
+            entries.push(SubagentModelEntry::Header {
+                title: "Unavailable Models".into(),
+                has_border: matches!(entries.last(), Some(SubagentModelEntry::Model(_))),
+            });
+            entries.extend(unavailable.into_iter().map(SubagentModelEntry::Unavailable));
+        }
+
+        // A refresh must not retarget Enter. Row zero is always a header or absent.
         let selected_entry = self.entries.get(self.selected_index);
-        let selected_index = if query == self.query {
+        self.selected_index = if self.query.as_deref() == Some(query) {
             entries
                 .iter()
                 .position(|entry| match (selected_entry, entry) {
@@ -163,20 +205,18 @@ impl SubagentModelSelectorDelegate {
                     (
                         Some(SubagentModelEntry::Model(selected)),
                         SubagentModelEntry::Model(model),
-                    ) => selected.model.is_same_as(&model.model),
+                    ) => selected.model.is_same_as(&model.model) && entry.selectable(settings),
+                    (
+                        Some(SubagentModelEntry::Unavailable(selected)),
+                        SubagentModelEntry::Unavailable(model),
+                    ) => selected == model,
                     _ => false,
                 })
         } else {
-            None
-        };
-        self.selected_index = selected_index
-            .or_else(|| {
-                entries
-                    .iter()
-                    .position(|entry| !matches!(entry, SubagentModelEntry::Header { .. }))
-            })
-            .unwrap_or(0);
-        self.query = query.to_string();
+            entries.iter().position(|entry| entry.selectable(settings))
+        }
+        .unwrap_or(0);
+        self.query = Some(query.to_string());
         self.entries = entries;
     }
 }
@@ -201,11 +241,15 @@ impl PickerDelegate for SubagentModelSelectorDelegate {
         cx.notify();
     }
 
-    fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
-        matches!(
-            self.entries.get(ix),
-            Some(SubagentModelEntry::Rule(_) | SubagentModelEntry::Model(_))
-        )
+    fn can_select(&self, ix: usize, _window: &mut Window, cx: &mut Context<Picker<Self>>) -> bool {
+        self.entries
+            .get(ix)
+            .is_some_and(|entry| entry.selectable(AgentSettings::get_global(cx)))
+    }
+
+    fn select_on_hover(&self) -> bool {
+        // A provider refresh can move a different row under a stationary pointer.
+        false
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
@@ -237,8 +281,11 @@ impl PickerDelegate for SubagentModelSelectorDelegate {
 
     // Choices apply immediately and the menu stays open, so several models can be toggled.
     fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        match self.entries.get(self.selected_index) {
-            Some(SubagentModelEntry::Rule(rule)) => {
+        let Some(entry) = self.entries.get(self.selected_index) else {
+            return;
+        };
+        let model = match entry {
+            SubagentModelEntry::Rule(rule) => {
                 let rule = *rule;
                 update_settings_file(self.fs.clone(), cx, move |settings, _cx| {
                     settings
@@ -246,28 +293,33 @@ impl PickerDelegate for SubagentModelSelectorDelegate {
                         .get_or_insert_default()
                         .allowed_subagent_models = Some(rule);
                 });
+                return;
             }
-            Some(SubagentModelEntry::Model(model_info)) => {
-                let model = SubagentModel {
-                    provider: model_info.model.provider_id().0.to_string().into(),
-                    model: model_info.model.id().0.to_string(),
-                };
-                update_settings_file(self.fs.clone(), cx, move |settings, _cx| {
-                    let agent = settings.agent.get_or_insert_default();
-                    let selected_models = agent.selected_subagent_models.get_or_insert_default();
-                    match selected_models
-                        .iter()
-                        .position(|selected| *selected == model)
-                    {
-                        Some(index) => {
-                            selected_models.remove(index);
-                        }
-                        None => selected_models.push(model),
-                    }
-                });
-            }
-            Some(SubagentModelEntry::Header { .. }) | None => {}
+            SubagentModelEntry::Model(info) => SubagentModel {
+                provider: info.model.provider_id().0.to_string().into(),
+                model: info.model.id().0.to_string(),
+            },
+            SubagentModelEntry::Unavailable(model) => model.clone(),
+            SubagentModelEntry::Header { .. } => return,
+        };
+        let can_add =
+            matches!(entry, SubagentModelEntry::Model(info) if info.model.is_disabled().is_none());
+        if !can_add
+            && !AgentSettings::get_global(cx)
+                .selected_subagent_models
+                .contains(&model)
+        {
+            return;
         }
+        update_settings_file(self.fs.clone(), cx, move |settings, _cx| {
+            let agent = settings.agent.get_or_insert_default();
+            let selected = agent.selected_subagent_models.get_or_insert_default();
+            let previous_count = selected.len();
+            selected.retain(|candidate| *candidate != model);
+            if can_add && selected.len() == previous_count {
+                selected.push(model);
+            }
+        });
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -294,24 +346,29 @@ impl PickerDelegate for SubagentModelSelectorDelegate {
                     .into_any_element()
             }
             SubagentModelEntry::Model(model_info) => {
-                ModelSelectorListItem::new(ix, model_info.model.name().0)
+                let checked = is_selected(model_info, agent_settings);
+                let disabled = model_info.model.is_disabled();
+                let name = model_info.model.name().0;
+                let title = if checked && disabled.is_some() {
+                    format!("Disabled · {name}").into()
+                } else {
+                    name
+                };
+                ModelSelectorListItem::new(ix, title)
+                    .when(!checked, |item| item.disabled(disabled))
                     .map(|this| match &model_info.icon {
                         IconOrSvg::Icon(icon_name) => this.icon(*icon_name),
                         IconOrSvg::Svg(icon_path) => this.icon_path(icon_path.clone()),
                     })
-                    .is_selected(
-                        agent_settings
-                            .selected_subagent_models
-                            .iter()
-                            .any(|selected| {
-                                selected.matches_model(
-                                    &model_info.model.provider_id().0,
-                                    &model_info.model.id().0,
-                                )
-                            }),
-                    )
+                    .is_selected(checked)
                     .is_focused(selected)
                     .is_latest(model_info.model.is_latest())
+                    .into_any_element()
+            }
+            SubagentModelEntry::Unavailable(model) => {
+                ModelSelectorListItem::new(ix, model.to_string())
+                    .is_selected(true)
+                    .is_focused(selected)
                     .into_any_element()
             }
         })
@@ -323,13 +380,13 @@ mod tests {
     use super::*;
     use fs::FakeFs;
     use gpui::{Focusable, KeyBinding, TestAppContext};
+    use language_model::fake_provider::FakeLanguageModelProvider;
 
-    #[gpui::test]
-    async fn test_subagent_model_selector_keyboard_and_settings(cx: &mut TestAppContext) {
+    async fn init(cx: &mut TestAppContext) -> (Arc<FakeFs>, Arc<FakeLanguageModelProvider>) {
         let fs = FakeFs::new(cx.executor());
         fs.create_dir(paths::config_dir()).await.unwrap();
         fs.insert_file(paths::settings_file(), b"{}".to_vec()).await;
-        cx.update(|cx| {
+        let provider = cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
             <dyn Fs>::set_global(fs.clone(), cx);
@@ -343,7 +400,189 @@ mod tests {
                 KeyBinding::new("enter", menu::Confirm, Some("Picker")),
                 KeyBinding::new("escape", menu::Cancel, Some("Picker")),
             ]);
+            provider
         });
+        (fs, provider)
+    }
+
+    #[gpui::test]
+    async fn test_provider_removal_does_not_retarget_search(cx: &mut TestAppContext) {
+        init(cx).await;
+        let (picker, cx) = cx.add_window_view(subagent_model_selector);
+        picker.update_in(cx, |picker, window, cx| {
+            window.focus(&picker.focus_handle(cx), cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        cx.simulate_input("chosen");
+        cx.update(|_, cx| {
+            let provider = Arc::new(FakeLanguageModelProvider::new(
+                "team/api".to_string().into(),
+                "Team API".to_string().into(),
+            ));
+            provider.model("chosen-model");
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider, cx);
+            });
+        });
+        cx.run_until_parked();
+        for provider in ["fake", "team/api"] {
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                assert!(matches!(
+                    delegate.entries.get(delegate.selected_index()),
+                    Some(SubagentModelEntry::Model(info)) if &*info.model.provider_id().0 == provider
+                ));
+            });
+            cx.update(|_, cx| {
+                LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                    registry.unregister_provider(provider.to_string().into(), cx);
+                });
+            });
+            cx.run_until_parked();
+            picker.update_in(cx, |picker, window, cx| picker.refresh(window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, cx| {
+                assert_eq!(picker.query(cx), "chosen");
+                let delegate = &picker.delegate;
+                assert!(matches!(
+                    delegate.entries.get(delegate.selected_index()),
+                    Some(SubagentModelEntry::Header { .. }) | None
+                ));
+                assert_eq!(
+                    delegate.match_count(),
+                    if provider == "fake" { 2 } else { 0 }
+                );
+            });
+            cx.simulate_keystrokes("enter");
+            cx.read(|cx| {
+                let settings = AgentSettings::get_global(cx);
+                assert_eq!(
+                    settings.allowed_subagent_models,
+                    AllowedSubagentModels::SelectedOnly
+                );
+                assert!(settings.selected_subagent_models.is_empty());
+            });
+            cx.simulate_keystrokes("down");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_last_provider_removal_keeps_selected_model_removable(cx: &mut TestAppContext) {
+        init(cx).await;
+        let (picker, cx) = cx.add_window_view(subagent_model_selector);
+        picker.update_in(cx, |picker, window, cx| {
+            window.focus(&picker.focus_handle(cx), cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down down down enter");
+        cx.update(|_, cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.unregister_provider("fake".to_string().into(), cx);
+            });
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert!(matches!(
+                delegate.entries.get(delegate.selected_index()),
+                Some(SubagentModelEntry::Header { .. })
+            ));
+            assert!(matches!(
+                delegate.entries.last(),
+                Some(SubagentModelEntry::Unavailable(model)) if model.matches_model("fake", "chosen-model")
+            ));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(settings.selected_subagent_models.len(), 1);
+            assert_eq!(
+                settings.allowed_subagent_models,
+                AllowedSubagentModels::SelectedOnly
+            );
+        });
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            let settings = AgentSettings::get_global(cx);
+            assert!(settings.selected_subagent_models.is_empty());
+            assert_eq!(
+                settings.allowed_subagent_models,
+                AllowedSubagentModels::SelectedOnly
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_unavailable_and_disabled_models_are_removal_only(cx: &mut TestAppContext) {
+        let (fs, provider) = init(cx).await;
+        provider.update_model("chosen-model", |model| {
+            model.disabled_reason = Some(language_model::DisabledReason::new("Not available"));
+        });
+        let disabled = SubagentModel {
+            provider: "fake".to_string().into(),
+            model: "chosen-model".to_string(),
+        };
+        let stale = SubagentModel {
+            provider: "team/api".to_string().into(),
+            model: disabled.model.clone(),
+        };
+        let selected = vec![disabled.clone(), stale.clone(), disabled.clone(), stale];
+        cx.update(|cx| {
+            update_settings_file(fs.clone(), cx, move |settings, _| {
+                let agent = settings.agent.get_or_insert_default();
+                agent.allowed_subagent_models = Some(AllowedSubagentModels::SelectedOnly);
+                agent.selected_subagent_models = Some(selected);
+            });
+        });
+        cx.run_until_parked();
+        let (picker, cx) = cx.add_window_view(subagent_model_selector);
+        picker.update_in(cx, |picker, window, cx| {
+            window.focus(&picker.focus_handle(cx), cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("chosen");
+        picker.update_in(cx, |picker, window, cx| {
+            let delegate = &picker.delegate;
+            assert_eq!(delegate.match_count(), 4);
+            assert!(delegate.can_select(1, window, cx));
+            assert!(delegate.can_select(3, window, cx));
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            assert_eq!(
+                AgentSettings::get_global(cx).selected_subagent_models,
+                [disabled.clone(), disabled]
+            );
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        picker.update_in(cx, |picker, window, cx| {
+            assert!(!picker.delegate.can_select(1, window, cx));
+            let settings = AgentSettings::get_global(cx);
+            assert!(settings.selected_subagent_models.is_empty());
+            assert_eq!(
+                settings.allowed_subagent_models,
+                AllowedSubagentModels::SelectedOnly
+            );
+        });
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
+        assert_eq!(
+            saved["agent"]["selected_subagent_models"],
+            serde_json::json!([])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_model_selector_keyboard_and_settings(cx: &mut TestAppContext) {
+        let (fs, _) = init(cx).await;
         let (picker, cx) = cx.add_window_view(subagent_model_selector);
         picker.update_in(cx, |picker, window, cx| {
             window.focus(&picker.focus_handle(cx), cx)
